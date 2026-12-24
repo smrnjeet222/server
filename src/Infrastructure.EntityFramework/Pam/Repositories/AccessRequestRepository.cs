@@ -1,4 +1,4 @@
-﻿using AutoMapper;
+using AutoMapper;
 using Bit.Infrastructure.EntityFramework.Repositories;
 using Bit.Pam.Entities;
 using Bit.Pam.Enums;
@@ -21,31 +21,43 @@ public class AccessRequestRepository : Repository<CoreEntity, EfModel, Guid>, IA
         : base(serviceScopeFactory, mapper, context => context.AccessRequests)
     { }
 
-    /// <remarks>Serializable, retried on a fresh transaction after a provider serialization failure.</remarks>
+    /// <remarks>
+    /// Serialized per requester and item by <see cref="PamAdvisoryLock"/> (mirroring <c>sp_getapplock</c> in
+    /// <c>AccessRequest_CreateIfNoOpen</c>) under Read Committed so unrelated requests never conflict or deadlock.
+    /// </remarks>
     public Task<AccessRequestCreateOutcome> CreateIfNoOpenAsync(CoreEntity request, DateTime now)
         => SerializableRetry.RunAsync(async () =>
         {
             using var scope = ServiceScopeFactory.CreateScope();
             var dbContext = GetDatabaseContext(scope);
 
-            await using var transaction = await dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+            await using var _ = await PamAdvisoryLock.AcquireAsync(dbContext, $"PamAccess:{request.RequesterId}:{request.CipherId}");
 
-            var conflict = await FindSubmitConflictAsync(dbContext, request.RequesterId, request.CipherId, now);
-            if (conflict is not null)
+            try
+            {
+                var conflict = await FindSubmitConflictAsync(dbContext, request.RequesterId, request.CipherId, now);
+                if (conflict is not null)
+                {
+                    await transaction.RollbackAsync();
+                    return conflict.Value;
+                }
+
+                var requestEntity = Mapper.Map<EfModel>(request);
+                requestEntity.ExtensionOfLeaseId = null;
+                requestEntity.Action = AccessRequestAction.None;
+                requestEntity.ActionDate = null;
+                await dbContext.AccessRequests.AddAsync(requestEntity);
+                await dbContext.SaveChangesAsync();
+                await transaction.CommitAsync();
+
+                return AccessRequestCreateOutcome.Created;
+            }
+            catch
             {
                 await transaction.RollbackAsync();
-                return conflict.Value;
+                throw;
             }
-
-            var requestEntity = Mapper.Map<EfModel>(request);
-            requestEntity.ExtensionOfLeaseId = null;
-            requestEntity.Action = AccessRequestAction.None;
-            requestEntity.ActionDate = null;
-            await dbContext.AccessRequests.AddAsync(requestEntity);
-            await dbContext.SaveChangesAsync();
-            await transaction.CommitAsync();
-
-            return AccessRequestCreateOutcome.Created;
         });
 
     /// <summary>
@@ -78,7 +90,10 @@ public class AccessRequestRepository : Repository<CoreEntity, EfModel, Guid>, IA
         return null;
     }
 
-    /// <remarks>Serializable, retried on a fresh transaction after a provider serialization failure.</remarks>
+    /// <remarks>
+    /// Serialized per requester and item by <see cref="PamAdvisoryLock"/> (mirroring <c>sp_getapplock</c> in
+    /// <c>AccessRequest_CreateAutoApproved</c>) under Read Committed so unrelated requests never conflict or deadlock.
+    /// </remarks>
     public Task<AccessRequestCreateOutcome> CreateAutoApprovedAsync(CoreEntity request, AccessDecision decision)
         => SerializableRetry.RunAsync(() => CreateAutoApprovedCoreAsync(request, decision));
 
@@ -87,38 +102,47 @@ public class AccessRequestRepository : Repository<CoreEntity, EfModel, Guid>, IA
         using var scope = ServiceScopeFactory.CreateScope();
         var dbContext = GetDatabaseContext(scope);
 
-        await using var transaction = await dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+        await using var _ = await PamAdvisoryLock.AcquireAsync(dbContext, $"PamAccess:{request.RequesterId}:{request.CipherId}");
 
-        // CreationDate is the submit time.
-        var conflict = await FindSubmitConflictAsync(dbContext, request.RequesterId, request.CipherId, request.CreationDate);
-        if (conflict is not null)
+        try
+        {
+            // CreationDate is the submit time.
+            var conflict = await FindSubmitConflictAsync(dbContext, request.RequesterId, request.CipherId, request.CreationDate);
+            if (conflict is not null)
+            {
+                await transaction.RollbackAsync();
+                return conflict.Value;
+            }
+
+            // ExtensionOfLeaseId stays null; an original request's lease points back via AccessLease.AccessRequestId.
+            var requestEntity = Mapper.Map<EfModel>(request);
+            requestEntity.ExtensionOfLeaseId = null;
+            requestEntity.Action = AccessRequestAction.Approved;
+            requestEntity.ActionDate = request.CreationDate;
+
+            var decisionEntity = Mapper.Map<EfDecision>(decision);
+            decisionEntity.AccessRequestId = request.Id;
+            decisionEntity.DeciderKind = AccessDeciderKind.Automatic;
+            decisionEntity.ApproverId = null;
+            decisionEntity.Verdict = AccessDecisionVerdict.Approve;
+            decisionEntity.Comment = null;
+            decisionEntity.EvaluationContext = null;
+            decisionEntity.CreationDate = request.CreationDate;
+
+            await dbContext.AccessRequests.AddAsync(requestEntity);
+            await dbContext.AccessDecisions.AddAsync(decisionEntity);
+            await dbContext.SaveChangesAsync();
+
+            await transaction.CommitAsync();
+
+            return AccessRequestCreateOutcome.Created;
+        }
+        catch
         {
             await transaction.RollbackAsync();
-            return conflict.Value;
+            throw;
         }
-
-        // ExtensionOfLeaseId stays null; an original request's lease points back via AccessLease.AccessRequestId.
-        var requestEntity = Mapper.Map<EfModel>(request);
-        requestEntity.ExtensionOfLeaseId = null;
-        requestEntity.Action = AccessRequestAction.Approved;
-        requestEntity.ActionDate = request.CreationDate;
-
-        var decisionEntity = Mapper.Map<EfDecision>(decision);
-        decisionEntity.AccessRequestId = request.Id;
-        decisionEntity.DeciderKind = AccessDeciderKind.Automatic;
-        decisionEntity.ApproverId = null;
-        decisionEntity.Verdict = AccessDecisionVerdict.Approve;
-        decisionEntity.Comment = null;
-        decisionEntity.EvaluationContext = null;
-        decisionEntity.CreationDate = request.CreationDate;
-
-        await dbContext.AccessRequests.AddAsync(requestEntity);
-        await dbContext.AccessDecisions.AddAsync(decisionEntity);
-        await dbContext.SaveChangesAsync();
-
-        await transaction.CommitAsync();
-
-        return AccessRequestCreateOutcome.Created;
     }
 
     public async Task<CoreEntity?> GetActivePendingByRequesterIdCipherIdAsync(Guid requesterId, Guid cipherId, DateTime now)

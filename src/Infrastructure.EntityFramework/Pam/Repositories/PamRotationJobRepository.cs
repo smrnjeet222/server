@@ -1,4 +1,4 @@
-﻿using System.Data;
+using System.Data;
 using AutoMapper;
 using Bit.Core.Utilities;
 using Bit.Core.Vault.Enums;
@@ -39,8 +39,18 @@ public class PamRotationJobRepository : BaseEntityFrameworkRepository, IPamRotat
     {
         using var scope = ServiceScopeFactory.CreateScope();
         var dbContext = GetDatabaseContext(scope);
-        // A loser aborted at commit by a concurrent Serializable transaction is replayed by SerializableRetry.
-        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        // Read Committed plus locking the config row serializes job creation and config deletion per config only,
+        // avoiding Serializable table/page/gap locks that conflict with unrelated configs.
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+
+        var configLocked = await dbContext.PamRotationConfigs
+            .Where(c => c.Id == job.RotationConfigId)
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.RevisionDate, c => c.RevisionDate));
+        if (configLocked == 0)
+        {
+            await transaction.RollbackAsync();
+            return PamRotationJobCreateOutcome.ConfigNotOfferable;
+        }
 
         // Re-checked so a config or target disabled between read and write cannot mint a job.
         var offerable = await dbContext.PamRotationConfigs
@@ -55,9 +65,8 @@ public class PamRotationJobRepository : BaseEntityFrameworkRepository, IPamRotat
             return PamRotationJobCreateOutcome.ConfigNotOfferable;
         }
 
-        // AtMostOneActiveJobPerConfig: Serializable holds the predicate's range, so a concurrent create for the same
-        // config fails to serialize. A timed-out job holds its config until the sweep records it, so the sweep's
-        // reschedule lands first.
+        // AtMostOneActiveJobPerConfig: serialized by the config row lock above. A timed-out job holds its config
+        // until the sweep records it, so the sweep's reschedule lands first.
         var hasActiveJob = await dbContext.PamRotationJobs
             .AnyAsync(j => j.RotationConfigId == job.RotationConfigId
                 && (j.Action == PamRotationJobAction.None || j.Action == PamRotationJobAction.Claimed)
@@ -385,39 +394,56 @@ public class PamRotationJobRepository : BaseEntityFrameworkRepository, IPamRotat
     {
         using var scope = ServiceScopeFactory.CreateScope();
         var dbContext = GetDatabaseContext(scope);
-        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        // Read Committed plus claiming the job row matches the procedure's UPDLOCK and AcceptCipherWriteInternalAsync.
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
 
-        // CipherUpdated is the VerifiedBeforeSuccess backstop: an access connector cannot report success for a rotation
-        // whose new secret never reached the vault.
-        var jobId = await dbContext.PamRotationAttempts
+        var candidate = await dbContext.PamRotationAttempts
             .Where(a => a.Id == attemptId
                 && a.Action == PamRotationAttemptAction.None
                 && a.ClaimedByAccessConnectorId == accessConnectorId
                 && a.CipherUpdated)
-            .Join(dbContext.PamRotationJobs, a => a.JobId, j => j.Id, (a, j) => new { Attempt = a, Job = j })
-            .Where(x => x.Job.Action == PamRotationJobAction.Claimed
-                && x.Job.ExpirationDate > now
-                && x.Job.ClaimedByAccessConnectorId == accessConnectorId
-                && x.Job.ClaimedDate == x.Attempt.CreationDate)
-            .Select(x => (Guid?)x.Job.Id)
+            .Select(a => new { a.JobId, a.CreationDate })
             .FirstOrDefaultAsync();
-
-        if (jobId is null)
+        if (candidate is null)
         {
             await transaction.RollbackAsync();
             return PamRotationAttemptResolveOutcome.Rejected;
         }
 
-        await dbContext.PamRotationAttempts
-            .Where(a => a.Id == attemptId)
+        // Locks the job row and re-checks the claim so concurrent release/resolve waits for this commit.
+        var claimed = await dbContext.PamRotationJobs
+            .Where(j => j.Id == candidate.JobId
+                && j.Action == PamRotationJobAction.Claimed
+                && j.ExpirationDate > now
+                && j.ClaimedByAccessConnectorId == accessConnectorId
+                && j.ClaimedDate == candidate.CreationDate)
+            .ExecuteUpdateAsync(s => s.SetProperty(j => j.ClaimedDate, j => j.ClaimedDate));
+        if (claimed == 0)
+        {
+            await transaction.RollbackAsync();
+            return PamRotationAttemptResolveOutcome.Rejected;
+        }
+
+        // CipherUpdated is the VerifiedBeforeSuccess backstop: an access connector cannot report success for a rotation
+        // whose new secret never reached the vault.
+        var attemptUpdated = await dbContext.PamRotationAttempts
+            .Where(a => a.Id == attemptId
+                && a.Action == PamRotationAttemptAction.None
+                && a.ClaimedByAccessConnectorId == accessConnectorId
+                && a.CipherUpdated)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(a => a.Action, PamRotationAttemptAction.Rotated)
                 .SetProperty(a => a.SessionTermination, sessionTermination)
                 .SetProperty(a => a.ResolvedDate, now));
+        if (attemptUpdated == 0)
+        {
+            await transaction.RollbackAsync();
+            return PamRotationAttemptResolveOutcome.Rejected;
+        }
 
         // Written with the attempt, so a Rotated attempt always has a Succeeded job: success wins by construction.
         await dbContext.PamRotationJobs
-            .Where(j => j.Id == jobId.Value)
+            .Where(j => j.Id == candidate.JobId)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(j => j.Action, PamRotationJobAction.Succeeded)
                 .SetProperty(j => j.ClaimedByAccessConnectorId, (Guid?)null)
@@ -438,33 +464,49 @@ public class PamRotationJobRepository : BaseEntityFrameworkRepository, IPamRotat
     {
         using var scope = ServiceScopeFactory.CreateScope();
         var dbContext = GetDatabaseContext(scope);
-        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        // Read Committed plus claiming the job row matches the procedure's UPDLOCK and AcceptCipherWriteInternalAsync.
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
 
-        var jobId = await dbContext.PamRotationAttempts
+        var candidate = await dbContext.PamRotationAttempts
             .Where(a => a.Id == attemptId
                 && a.Action == PamRotationAttemptAction.None
                 && a.ClaimedByAccessConnectorId == accessConnectorId)
-            .Join(dbContext.PamRotationJobs, a => a.JobId, j => j.Id, (a, j) => new { Attempt = a, Job = j })
-            .Where(x => x.Job.Action == PamRotationJobAction.Claimed
-                && x.Job.ExpirationDate > now
-                && x.Job.ClaimedByAccessConnectorId == accessConnectorId
-                && x.Job.ClaimedDate == x.Attempt.CreationDate)
-            .Select(x => (Guid?)x.Job.Id)
+            .Select(a => new { a.JobId, a.CreationDate })
             .FirstOrDefaultAsync();
-
-        if (jobId is null)
+        if (candidate is null)
         {
             await transaction.RollbackAsync();
             return new PamRotationFailureResult { Outcome = PamRotationAttemptResolveOutcome.Rejected };
         }
 
-        await dbContext.PamRotationAttempts
-            .Where(a => a.Id == attemptId)
+        var jobId = (Guid?)candidate.JobId;
+        var claimed = await dbContext.PamRotationJobs
+            .Where(j => j.Id == jobId.Value
+                && j.Action == PamRotationJobAction.Claimed
+                && j.ExpirationDate > now
+                && j.ClaimedByAccessConnectorId == accessConnectorId
+                && j.ClaimedDate == candidate.CreationDate)
+            .ExecuteUpdateAsync(s => s.SetProperty(j => j.ClaimedDate, j => j.ClaimedDate));
+        if (claimed == 0)
+        {
+            await transaction.RollbackAsync();
+            return new PamRotationFailureResult { Outcome = PamRotationAttemptResolveOutcome.Rejected };
+        }
+
+        var attemptUpdated = await dbContext.PamRotationAttempts
+            .Where(a => a.Id == attemptId
+                && a.Action == PamRotationAttemptAction.None
+                && a.ClaimedByAccessConnectorId == accessConnectorId)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(a => a.Action, PamRotationAttemptAction.Errored)
                 .SetProperty(a => a.FailureReason, failureReason)
                 .SetProperty(a => a.SyncState, syncState)
                 .SetProperty(a => a.ResolvedDate, now));
+        if (attemptUpdated == 0)
+        {
+            await transaction.RollbackAsync();
+            return new PamRotationFailureResult { Outcome = PamRotationAttemptResolveOutcome.Rejected };
+        }
 
         // Abandoned attempts are not counted, so a release or timeout does not charge the retry budget.
         var erroredCount = await dbContext.PamRotationAttempts
@@ -578,7 +620,9 @@ public class PamRotationJobRepository : BaseEntityFrameworkRepository, IPamRotat
     {
         using var scope = ServiceScopeFactory.CreateScope();
         var dbContext = GetDatabaseContext(scope);
-        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        // Read Committed matches PamRotationJob_UpdateManyReleaseExpiredLeases; deterministic JobId order and the full
+        // CAS predicate below avoid deadlocks and prevent releasing a claim that moved in between.
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
 
         var staleBefore = now - offlineAfter;
 
@@ -607,6 +651,7 @@ public class PamRotationJobRepository : BaseEntityFrameworkRepository, IPamRotat
         // otherwise read the nulled column.
         var released = candidates
             .Where(c => c.ClaimedDate!.Value + releaseDelay <= now)
+            .OrderBy(c => c.JobId)
             .ToList();
         if (released.Count == 0)
         {
@@ -620,7 +665,11 @@ public class PamRotationJobRepository : BaseEntityFrameworkRepository, IPamRotat
         {
             var nextClaimableDate = job.ClaimedDate!.Value + releaseDelay;
             var updated = await dbContext.PamRotationJobs
-                .Where(j => j.Id == job.JobId && j.Action == PamRotationJobAction.Claimed)
+                .Where(j => j.Id == job.JobId
+                    && j.Action == PamRotationJobAction.Claimed
+                    && j.ExpirationDate > now
+                    && j.ClaimedByAccessConnectorId == job.PreviousClaimedByAccessConnectorId
+                    && j.ClaimedDate == job.ClaimedDate)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(j => j.Action, PamRotationJobAction.None)
                     .SetProperty(j => j.NextClaimableDate, nextClaimableDate)

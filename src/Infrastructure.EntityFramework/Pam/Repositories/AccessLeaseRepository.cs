@@ -1,4 +1,4 @@
-﻿using AutoMapper;
+using AutoMapper;
 using Bit.Infrastructure.EntityFramework.Repositories;
 using Bit.Pam.Entities;
 using Bit.Pam.Enums;
@@ -123,26 +123,33 @@ public class AccessLeaseRepository : Repository<CoreEntity, EfModel, Guid>, IAcc
         using var scope = ServiceScopeFactory.CreateScope();
         var dbContext = GetDatabaseContext(scope);
 
-        // Serializable covers the live-lease guards, matching the procedure's lock; every other write here is
-        // protected by the claim below instead.
-        await using var transaction = await dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+        // Read Committed plus PamAdvisoryLock replaces Serializable predicate/gap locks:
+        //   1. PamAccess:{RequesterId}:{CipherId} serializes submits and activations per requester and item.
+        //   2. Claiming the AccessRequest row serializes activation against retraction and duplicate activation.
+        //   3. PamCipher:{CipherId} (when enforceSingleActiveLease) serializes cross-user activations per cipher.
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+
+        var cipherId = await dbContext.AccessRequests
+            .Where(r => r.Id == lease.AccessRequestId)
+            .Select(r => (Guid?)r.CipherId)
+            .FirstOrDefaultAsync();
+        if (cipherId is null)
+        {
+            await transaction.RollbackAsync();
+            return AccessLeaseMintOutcome.PreconditionFailed;
+        }
+
+        await using var accessLock = await PamAdvisoryLock.AcquireAsync(dbContext, $"PamAccess:{lease.RequesterId}:{cipherId.Value}");
+        PamAdvisoryLock? cipherLock = null;
 
         try
         {
-            // Claims the request row first, closing a write-skew race with retraction (mirrors the procedure's
-            // claim); must stay ahead of the singleton guard, since reversing that lock order would deadlock.
-            // Serializable alone doesn't catch this, as SSI only detects cycles among Serializable transactions.
-            // Preconditions re-check in one CAS, so a concurrent retraction yields a clean zero-row outcome.
+            // Claims the request row first in its own statement, closing a write-skew race with retraction (mirrors
+            // the procedure's claim). Keeping the precondition check in the following statement ensures PostgreSQL
+            // Read Committed reads a fresh snapshot after waiting on a held row instead of evaluating a stale subquery.
             var claimed = await dbContext.AccessRequests
-                .Where(r => r.Id == lease.AccessRequestId
-                    && r.RequesterId == lease.RequesterId
-                    && r.Action == AccessRequestAction.Approved
-                    // An extension applies in place at approval and never mints its own lease; it stays Approved with no produced lease.
-                    && r.ExtensionOfLeaseId == null
-                    && r.NotBefore <= now
-                    && r.NotAfter > now
-                    && !dbContext.AccessLeases.Any(l => l.AccessRequestId == r.Id))
-                .ExecuteUpdateAsync(s => s.SetProperty(r => r.Action, AccessRequestAction.Approved));
+                .Where(r => r.Id == lease.AccessRequestId)
+                .ExecuteUpdateAsync(s => s.SetProperty(r => r.Action, r => r.Action));
 
             if (claimed == 0)
             {
@@ -150,11 +157,23 @@ public class AccessLeaseRepository : Repository<CoreEntity, EfModel, Guid>, IAcc
                 return AccessLeaseMintOutcome.PreconditionFailed;
             }
 
-            // The claim already holds the row for this transaction, so this read can't miss or go stale; it supplies
-            // the columns the lease is minted from.
+            // The claim already holds the row for this transaction, so this read sees the committed state after any
+            // wait and supplies the columns the lease is minted from.
             var request = await dbContext.AccessRequests
                 .AsNoTracking()
-                .FirstAsync(r => r.Id == lease.AccessRequestId);
+                .FirstOrDefaultAsync(r => r.Id == lease.AccessRequestId
+                    && r.RequesterId == lease.RequesterId
+                    && r.Action == AccessRequestAction.Approved
+                    // An extension applies in place at approval and never mints its own lease; it stays Approved with no produced lease.
+                    && r.ExtensionOfLeaseId == null
+                    && r.NotBefore <= now
+                    && r.NotAfter > now
+                    && !dbContext.AccessLeases.Any(l => l.AccessRequestId == r.Id));
+            if (request is null)
+            {
+                await transaction.RollbackAsync();
+                return AccessLeaseMintOutcome.PreconditionFailed;
+            }
 
             // At most one live lease per requester and item, whatever the rule.
             var requesterHolds = await dbContext.AccessLeases
@@ -169,6 +188,10 @@ public class AccessLeaseRepository : Repository<CoreEntity, EfModel, Guid>, IAcc
 
             if (enforceSingleActiveLease)
             {
+                // Always acquired after PamAccess to keep a single lock order; serializes concurrent activations for
+                // the same cipher across different requesters.
+                cipherLock = await PamAdvisoryLock.AcquireAsync(dbContext, $"PamCipher:{request.CipherId}");
+
                 // Cipher comes from the request, not the caller's copy, to prevent a second concurrent lease.
                 var conflict = await dbContext.AccessLeases
                     .Where(l => l.CipherId == request.CipherId)
@@ -209,6 +232,18 @@ public class AccessLeaseRepository : Repository<CoreEntity, EfModel, Guid>, IAcc
             // genuine persistence failure must not be reported as a benign outcome.
             await transaction.RollbackAsync();
             return AccessLeaseMintOutcome.PreconditionFailed;
+        }
+        catch
+        {
+            await transaction.RollbackAsync();
+            throw;
+        }
+        finally
+        {
+            if (cipherLock is not null)
+            {
+                await cipherLock.DisposeAsync();
+            }
         }
     }
 
