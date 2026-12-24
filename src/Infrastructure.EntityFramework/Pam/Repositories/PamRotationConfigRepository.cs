@@ -1,4 +1,4 @@
-﻿using AutoMapper;
+using AutoMapper;
 using Bit.Infrastructure.EntityFramework.Repositories;
 using Bit.Pam.Enums;
 using Bit.Pam.Models;
@@ -138,11 +138,14 @@ public class PamRotationConfigRepository : Repository<CoreEntity, EfModel, Guid>
         using var scope = ServiceScopeFactory.CreateScope();
         var dbContext = GetDatabaseContext(scope);
 
-        // Serializable makes the active-job re-check and the deletes one indivisible step, so a job offered in
-        // between can't be torn out from under its access connector. A loser aborted at commit is replayed by
-        // SerializableRetry.
+        // Read Committed plus locking the config row serializes deletes against job creation for this config only,
+        // avoiding Serializable table/page/gap locks that conflict with unrelated configs.
         await using var transaction = await dbContext.Database.BeginTransactionAsync(
-            System.Data.IsolationLevel.Serializable);
+            System.Data.IsolationLevel.ReadCommitted);
+
+        await dbContext.PamRotationConfigs
+            .Where(c => c.Id == configId)
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.RevisionDate, c => c.RevisionDate));
 
         var hasActiveJob = await dbContext.PamRotationJobs
             .AnyAsync(j => j.RotationConfigId == configId
